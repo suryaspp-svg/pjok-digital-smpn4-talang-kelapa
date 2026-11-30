@@ -129,45 +129,44 @@ async function syncLmsTasks(silent=false){
     if(!r.ok) throw Error('HTTP '+r.status+' saat membaca API LMS');
     const j=await r.json();
     if(j.status!=='OK'||!Array.isArray(j.results)) throw Error(j.pesan||j.error||'Format jawaban API LMS tidak sesuai');
-
-    let unmatched=0;
-    const updatedKeys=new Set();
-    const newestByTask=new Map();
-
-    for(const x of j.results){
-      const nisn=String(x.nisn??'').replace(/\D/g,'');
-      const classKey=normalizeClassKey(x.kelas);
-      const student=STUDENTS.find(st=>String(st.nisn??'').replace(/\D/g,'')===nisn && normalizeClassKey(st.kelas)===classKey);
-      const bab=String(x.bab||'').match(/(?:BAB\s*)?([2-8])\b/i);
-      if(!student||!bab){unmatched++;continue;}
-      const grade=String(student.kelas).startsWith('VIII')?'VIII':'VII';
-      const key=student.no+'|'+grade+'|T|'+bab[1];
-      const value=Number(x.nilaiTugas);
-      if(!Number.isFinite(value)||value<0||value>100) continue;
-      const ts=lmsTimestamp(x.waktu);
-      const prev=newestByTask.get(key);
-      if(!prev||ts>=prev.ts) newestByTask.set(key,{value,ts,waktu:String(x.waktu??'')});
-    }
-
-    for(const [key,item] of newestByTask){
-      db.tasks[key]=db.tasks[key]||{};
-      const storedTs=lmsTimestamp(db.tasks[key].lmsUpdatedAt);
-      // Jangan menimpa nilai yang lebih baru; remedial guru tetap dipertahankan.
-      if(!db.tasks[key].lmsUpdatedAt||item.ts>=storedTs){
-        db.tasks[key].main=item.value;
-        db.tasks[key].lmsUpdatedAt=item.waktu;
-        db.tasks[key].source='LMS';
+    let unmatched=0; const updatedKeys=new Set(); const newestByMeeting=new Map();
+    // Reset only records previously owned by LMS aggregation. This prevents stale P1/P2 values
+    // from surviving when a meeting is absent from the current source data; manual/remedial fields remain.
+    for(const [key,record] of Object.entries(db.tasks||{})){
+      if(record && (record.source==='LMS P1+P2' || record.lmsP1!=null || record.lmsP2!=null || record.lmsP1UpdatedAt || record.lmsP2UpdatedAt)){
+        record.lmsP1=0; record.lmsP2=0; record.lmsP1UpdatedAt=''; record.lmsP2UpdatedAt='';
+        record.lmsP1Source='LMS'; record.lmsP2Source='LMS'; record.main=0; record.source='LMS P1+P2'; record.lmsUpdatedAt='';
         updatedKeys.add(key);
       }
     }
-
+    for(const x of j.results){
+      const nisn=String(x.nisn??'').replace(/\D/g,''); const classKey=normalizeClassKey(x.kelas);
+      const student=STUDENTS.find(st=>String(st.nisn??'').replace(/\D/g,'')===nisn && normalizeClassKey(st.kelas)===classKey);
+      const bab=String(x.bab||'').match(/(?:BAB\s*)?([1-8])\b/i); const meeting=String(x.pertemuan??'').match(/([12])/);
+      if(!student||!bab||!meeting){unmatched++;continue;}
+      const grade=String(student.kelas).startsWith('VIII')?'VIII':'VII'; const b=bab[1], p=meeting[1];
+      const key=student.no+'|'+grade+'|T|'+b; const value=Number(x.nilaiTugas);
+      if(!Number.isFinite(value)||value<0||value>100) continue;
+      const ts=lmsTimestamp(x.waktu); const mk=key+'|P'+p; const prev=newestByMeeting.get(mk);
+      if(!prev||ts>=prev.ts) newestByMeeting.set(mk,{key,p,value,ts,waktu:String(x.waktu??'')});
+    }
+    const byBab=new Map();
+    for(const [mk,item] of newestByMeeting){if(!byBab.has(item.key))byBab.set(item.key,{});byBab.get(item.key)[item.p]=item;}
+    for(const [key,meetings] of byBab){
+      db.tasks[key]=db.tasks[key]||{}; const record=db.tasks[key];
+      // Values were reset above; missing meeting remains 0. Select latest submission separately per P1/P2.
+      for(const p of ['1','2']){const item=meetings[p];if(!item)continue;
+        record['lmsP'+p]=item.value;record['lmsP'+p+'UpdatedAt']=item.waktu;record['lmsP'+p+'Source']='LMS';updatedKeys.add(key);
+      }
+      const v1=record.lmsP1==null?0:Number(record.lmsP1)||0; const v2=record.lmsP2==null?0:Number(record.lmsP2)||0;
+      record.main=Number(((v1+v2)/2).toFixed(1)); record.source='LMS P1+P2'; record.lmsUpdatedAt=[record.lmsP1UpdatedAt,record.lmsP2UpdatedAt].filter(Boolean).sort((a,b)=>lmsTimestamp(b)-lmsTimestamp(a))[0]||'';
+    }
     localStorage.setItem(KEY,JSON.stringify(db));
     if(document.getElementById('penilaian').classList.contains('active')) assessment();
-    if(!silent) alert('Sinkronisasi selesai: '+updatedKeys.size+' nilai tugas unik diperbarui; '+unmatched+' data tidak cocok.');
+    if(!silent) alert('Sinkronisasi selesai: '+updatedKeys.size+' nilai BAB diperbarui dari P1 dan P2 (pertemuan kosong dihitung 0); '+unmatched+' data tidak cocok.');
     return true;
   }catch(e){if(!silent)alert('Sinkronisasi LMS gagal: '+e.message);return false;}
 }
-
 function esc(s){return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]))}
 function show(id,el){document.querySelectorAll(".page").forEach(x=>x.classList.remove("active"));document.getElementById(id).classList.add("active");document.querySelectorAll("nav button").forEach(x=>x.classList.remove("active"));if(el)el.classList.add("active");render(id)}
 function render(id){({dashboard:dash,pengaturan:settingsPage,profile:profile,profil:profile,students:studentsPage,siswa:studentsPage,absensi:attendance,pembelajaran:learning,jurnal:journal,penilaian:assessment,pemantik:reflection,rekap:recap}[id]||dash)()}
@@ -391,10 +390,10 @@ function rawSpec(g,b,i){
 function autoScore(g,b,i,s,raw,raw2){let sp=rawSpec(g,b,i);if(!sp||raw===""||raw==null)return null;let n=+raw;if(!Number.isFinite(n))return null;if(sp.type==="error")return scoreBase(n);if(sp.type==="makes")return Math.max(0,Math.min(100,n*10));if(sp.type==="forehand")return forehandNorm(g,s.lp,n);if(sp.type==="fitness")return fitnessNorm(g,s.lp,n);if(sp.type==="sprint"){let vals=[n];if(raw2!==""&&raw2!=null&&Number.isFinite(+raw2))vals.push(+raw2);return sprintNorm(g,s.lp,Math.min(...vals))}return null}
 function fitnessNorm(g,lp,n){let a=g==="VII"?(lp==="L"?[[35,100],[31,95],[27,90],[23,85],[19,80],[15,75],[11,70],[7,65]]:[[30,100],[26,95],[22,90],[18,85],[15,80],[12,75],[9,70],[6,65]]):(lp==="L"?[[40,100],[36,95],[32,90],[28,85],[24,80],[20,75],[16,70],[12,65]]:[[35,100],[31,95],[27,90],[23,85],[19,80],[15,75],[11,70],[7,65]]);for(let [min,s] of a)if(n>=min)return s;return 60}
 function eff(x){if(!x||x.main==null||x.main==="")return null;return Math.max(+x.main||0,+x.rem||0)}
-function finalFor(s,b,g,n){let v=[];for(let i=0;i<n;i++){let e=eff(db.scores[scoreKey(s,b,i,g)]);if(e!=null)v.push(e)}return v.length?(v.reduce((a,x)=>a+x,0)/v.length).toFixed(1):null}
+function finalFor(s,b,g,n){let v=[];for(let i=0;i<n;i++){let e=eff(db.scores[scoreKey(s,b,i,g)]);v.push(e==null?0:e)}return v.some((x,i)=>eff(db.scores[scoreKey(s,b,i,g)])!=null)?(v.reduce((a,x)=>a+x,0)/n).toFixed(1):null}
 function updateAuto(el){let k=el.dataset.raw,sno=el.dataset.student,g=el.dataset.grade,b=el.dataset.bab,i=+el.dataset.idx;let st=STUDENTS.find(x=>String(x.no)===String(sno));let raw2=document.querySelector('[data-raw2="'+k+'"]');let out=document.querySelector('[data-auto="'+k+'"]');if(!st||!out)return;let v=autoScore(g,b,i,st,el.value,raw2?raw2.value:"");out.textContent=v==null?"-":v;let effEl=document.querySelector('[data-live-eff="'+k+'"]');let remEl=document.querySelector('[data-rem="'+k+'"]');if(effEl){let r=remEl&&remEl.value!==""?+remEl.value:null;effEl.textContent=v==null?(r==null?"-":r):Math.max(v,r==null?0:r)}let finalCell=document.querySelector('[data-final="'+sno+'|'+g+'|'+b+'"]');if(finalCell){let vals=[];document.querySelectorAll('[data-live-score="'+sno+'|'+g+'|'+b+'"]') .forEach(x=>{if(x.textContent!=="-")vals.push(+x.textContent)});finalCell.textContent=vals.length?(vals.reduce((a,x)=>a+x,0)/vals.length).toFixed(1):"-"}}
 function assessment(){let c=window.pClass||cls()[0]||"VII.1",g=grade(c),b=window.pBab||"1",info=CURRICULUM[g][b];document.getElementById("penilaian").innerHTML=`<div class="card"><h2>Penilaian Terintegrasi</h2><div class="row"><div><label>Kelas</label><select onchange="pClass=this.value;pBab='1';assessment()">${cls().map(x=>`<option ${x===c?"selected":""}>${x}</option>`).join("")}</select></div><div><label>BAB</label><select onchange="pBab=this.value;assessment()">${Object.keys(CURRICULUM[g]).map(k=>`<option value="${k}" ${k===b?"selected":""}>BAB ${k} — ${CURRICULUM[g][k].name}</option>`).join("")}</select></div></div><div class="box"><b>Alur otomatis:</b> masukkan hasil mentah siswa → nilai utama dihitung otomatis → bandingkan dengan remedial → <b>Nilai Efektif</b> → <b>Nilai BAB</b>. Nilai tugas tetap terpisah dan tidak masuk Nilai BAB.</div>${info.subs.map((m,i)=>`<div class="material"><h3>${i+1}. ${m.name}</h3><p class="muted">${m.assessment}</p>${instrumentHint(g,b,i)}</div>`).join("")}<div class="scroll"><table><thead><tr><th>Nama</th>${info.subs.map(m=>`<th>${m.name}</th>`).join("")}<th>Nilai BAB</th></tr></thead><tbody>${STUDENTS.filter(s=>s.kelas===c).map(s=>`<tr><td>${esc(s.nama)}<br><span class="muted">${s.lp}</span></td>${info.subs.map((m,i)=>{let k=scoreKey(s,b,i,g),x=db.scores[k]||{},sp=rawSpec(g,b,i);if(sp){let raw=x.raw??"",raw2=x.raw2??"",av=autoScore(g,b,i,s,raw,raw2),r=x.rem??"",live=av==null?(r===""?"-":r):Math.max(av,+r||0);return `<td><div class="muted" style="margin-bottom:4px">${sp.hint}</div>${sp.type==="sprint"?`<div class="two"><input class="score-input" type="number" step="0.01" min="0" placeholder="Percobaan 1" value="${raw}" data-raw="${k}" data-student="${s.no}" data-grade="${g}" data-bab="${b}" data-idx="${i}" oninput="updateAuto(this)"><input class="score-input" type="number" step="0.01" min="0" placeholder="Percobaan 2" value="${raw2}" data-raw2="${k}" data-student="${s.no}" data-grade="${g}" data-bab="${b}" data-idx="${i}" oninput="updateAuto(this)"></div>`:`<input class="score-input" type="number" min="0" placeholder="${sp.label}" value="${raw}" data-raw="${k}" data-student="${s.no}" data-grade="${g}" data-bab="${b}" data-idx="${i}" oninput="updateAuto(this)">`}<div class="box" style="margin:5px 0"><b>Nilai Otomatis:</b> <span data-auto="${k}">${av??"-"}</span></div><div class="two"><input class="score-input" type="number" min="0" max="100" placeholder="Remedial" value="${r}" data-rem="${k}"><span class="box" style="margin:0"><b>Efektif:</b> <span data-live-eff="${k}" data-live-score="${s.no}|${g}|${b}">${live}</span></span></div></td>`}let val=x.main??"",r=x.rem??"",live=eff(x)??"-";return `<td><div class="muted" style="margin-bottom:4px">Penilaian rubrik / nilai utama 0–100</div><div class="two"><input class="score-input" type="number" min="0" max="100" placeholder="Nilai utama" value="${val}" data-main="${k}"><input class="score-input" type="number" min="0" max="100" placeholder="Remedial" value="${r}" data-rem="${k}"></div><div class="box" style="margin:5px 0"><b>Efektif:</b> <span data-live-score="${s.no}|${g}|${b}">${live}</span></div></td>`}).join("")}<td class="pill" data-final="${s.no}|${g}|${b}">${finalFor(s,b,g,info.subs.length)??"-"}</td></tr>`).join("")}</tbody></table></div>
-<div class="material"><h3>📝 Tugas BAB ${b}</h3><button class="btn green" onclick="syncLmsTasks()">🔄 Ambil Nilai LMS dari Google Sheets</button><p class="muted">Nilai Quiz 40% + Challenge 60%. Nilai praktik dan remedial guru tidak diubah.</p><p class="muted">Nilai tugas disimpan terpisah dan <b>tidak masuk</b> ke perhitungan Nilai BAB.</p><div class="scroll"><table><thead><tr><th>Nama</th><th>Nilai Tugas</th><th>Remedial Tugas</th><th>Nilai Efektif Tugas</th></tr></thead><tbody>${STUDENTS.filter(s=>s.kelas===c).map(s=>{let k=s.no+"|"+g+"|T|"+b,x=db.tasks[k]||{};return `<tr><td>${esc(s.nama)}</td><td><input class="score-input" type="number" min="0" max="100" placeholder="Nilai" value="${x.main??""}" data-task-main="${k}"></td><td><input class="score-input" type="number" min="0" max="100" placeholder="Remedial" value="${x.rem??""}" data-task-rem="${k}"></td><td class="pill">${x.main==null?"-":Math.max(+x.main||0,+x.rem||0)}</td></tr>`}).join("")}</tbody></table></div></div><div class="actions"><button class="btn" onclick="saveScores('${g}','${b}',${info.subs.length})">Simpan Penilaian & Tugas</button></div></div>`}
+<div class="material"><h3>📝 Tugas BAB ${b}</h3><button class="btn green" onclick="syncLmsTasks()">🔄 Ambil Nilai LMS dari Google Sheets</button><p class="muted">Nilai LMS BAB dihitung dari rata-rata nilai Tugas P1 dan P2; pertemuan kosong dihitung 0. Remedial tugas guru tetap dipertahankan.</p><p class="muted">Nilai tugas disimpan terpisah dan <b>tidak masuk</b> ke perhitungan Nilai BAB.</p><div class="scroll"><table><thead><tr><th>Nama</th><th>Nilai Tugas</th><th>Remedial Tugas</th><th>Nilai Efektif Tugas</th></tr></thead><tbody>${STUDENTS.filter(s=>s.kelas===c).map(s=>{let k=s.no+"|"+g+"|T|"+b,x=db.tasks[k]||{};return `<tr><td>${esc(s.nama)}</td><td><input class="score-input" type="number" min="0" max="100" placeholder="Nilai" value="${x.main??""}" data-task-main="${k}"></td><td><input class="score-input" type="number" min="0" max="100" placeholder="Remedial" value="${x.rem??""}" data-task-rem="${k}"></td><td class="pill">${x.main==null?"-":Math.max(+x.main||0,+x.rem||0)}</td></tr>`}).join("")}</tbody></table></div></div><div class="actions"><button class="btn" onclick="saveScores('${g}','${b}',${info.subs.length})">Simpan Penilaian & Tugas</button></div></div>`}
 function instrumentHint(g,b,i){let sp=rawSpec(g,b,i);if(sp)return `<div class="box"><b>Input:</b> ${sp.label}. ${sp.hint}</div>`;return `<div class="box">Gunakan rubrik/nilai utama 0–100. Remedial lebih tinggi akan menjadi Nilai Efektif.</div>`}
 function scoreKey(s,b,i,g){return s.no+"|"+g+"|"+b+"|"+i}
 function saveScores(g,b,n){document.querySelectorAll("[data-raw]").forEach(e=>{let k=e.dataset.raw;db.scores[k]=db.scores[k]||{};db.scores[k].raw=e.value===""?null:+e.value});document.querySelectorAll("[data-raw2]").forEach(e=>{let k=e.dataset.raw2;db.scores[k]=db.scores[k]||{};db.scores[k].raw2=e.value===""?null:+e.value});document.querySelectorAll("[data-auto]").forEach(e=>{let k=e.dataset.auto,spKey=k;let [no,gg,bb,ii]=spKey.split("|");let st=STUDENTS.find(x=>String(x.no)===String(no));let raw=db.scores[k]?.raw,raw2=db.scores[k]?.raw2;let v=st?autoScore(gg,bb,+ii,st,raw,raw2):null;db.scores[k]=db.scores[k]||{};db.scores[k].main=v});document.querySelectorAll("[data-main]").forEach(e=>{db.scores[e.dataset.main]=db.scores[e.dataset.main]||{};db.scores[e.dataset.main].main=e.value===""?null:+e.value});document.querySelectorAll("[data-rem]").forEach(e=>{db.scores[e.dataset.rem]=db.scores[e.dataset.rem]||{};db.scores[e.dataset.rem].rem=e.value===""?null:+e.value});document.querySelectorAll("[data-task-main]").forEach(e=>{db.tasks[e.dataset.taskMain]=db.tasks[e.dataset.taskMain]||{};db.tasks[e.dataset.taskMain].main=e.value===""?null:+e.value});document.querySelectorAll("[data-task-rem]").forEach(e=>{db.tasks[e.dataset.taskRem]=db.tasks[e.dataset.taskRem]||{};db.tasks[e.dataset.taskRem].rem=e.value===""?null:+e.value});save();assessment();alert("Penilaian dan tugas tersimpan")}
